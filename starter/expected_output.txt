@@ -1,0 +1,359 @@
+
+ Spark 4.1.4  +  Apache Iceberg 1.12.0
+ Warehouse (local disk): file:///home/<you>/iceberg-demo/warehouse
+
+============================================================================================
+ STEP 1  |  CREATE an Iceberg table
+============================================================================================
+
+  sql> CREATE NAMESPACE IF NOT EXISTS lakehouse.bank
+
+  sql> DROP TABLE IF EXISTS lakehouse.bank.transactions PURGE
+
+  sql> CREATE TABLE lakehouse.bank.transactions (
+  sql>   txn_id      BIGINT,
+  sql>   account_id  STRING,
+  sql>   txn_type    STRING,
+  sql>   amount      DECIMAL(12,2),
+  sql>   txn_ts      TIMESTAMP
+  sql> )
+  sql> USING iceberg
+  sql> PARTITIONED BY (days(txn_ts))
+  sql> TBLPROPERTIES ('format-version' = '2')
+
+  Files in storage: after CREATE (metadata only, no data yet)
+  file:/home/<you>/iceberg-demo/warehouse/bank/transactions
+    metadata/  (2 files)
+      v1.metadata.json             1,054 B   <- table metadata: schema, partition spec, snapshot list
+      version-hint.text                1 B   <- pointer to the current metadata version
+    data/  (0 files)
+
+
+============================================================================================
+ STEP 2  |  INSERT the first batch  ->  snapshot #1
+============================================================================================
+
+  sql> INSERT INTO lakehouse.bank.transactions VALUES
+  sql>   (1001, 'ACC-01', 'DEPOSIT',    5000.00, TIMESTAMP '2026-12-01 09:15:00'),
+  sql>   (1002, 'ACC-02', 'DEPOSIT',    1200.00, TIMESTAMP '2026-12-01 10:30:00'),
+  sql>   (1003, 'ACC-01', 'WITHDRAWAL',  300.00, TIMESTAMP '2026-12-02 11:00:00'),
+  sql>   (1004, 'ACC-03', 'DEPOSIT',     750.00, TIMESTAMP '2026-12-02 14:45:00')
+
+  sql> SELECT * FROM lakehouse.bank.transactions ORDER BY txn_id
++------+----------+----------+-------+-------------------+
+|txn_id|account_id|txn_type  |amount |txn_ts             |
++------+----------+----------+-------+-------------------+
+|1001  |ACC-01    |DEPOSIT   |5000.00|2026-12-01 09:15:00|
+|1002  |ACC-02    |DEPOSIT   |1200.00|2026-12-01 10:30:00|
+|1003  |ACC-01    |WITHDRAWAL|300.00 |2026-12-02 11:00:00|
+|1004  |ACC-03    |DEPOSIT   |750.00 |2026-12-02 14:45:00|
++------+----------+----------+-------+-------------------+
+
+  Files in storage: after first INSERT (Parquet data + metadata tree)
+  file:/home/<you>/iceberg-demo/warehouse/bank/transactions
+    metadata/  (5 files)
+      d9eb0222...m0.avro           7,656 B   <- manifest: inventory of data files + column stats
+      snap-51878348....avro        4,480 B   <- manifest list: one per snapshot
+      v1.metadata.json             1,054 B   <- table metadata: schema, partition spec, snapshot list
+      v2.metadata.json             2,193 B   <- table metadata: schema, partition spec, snapshot list
+      version-hint.text                1 B   <- pointer to the current metadata version
+    data/  (2 files)
+      txn_ts_day=2026-12-01/00000-2-19a2b473....parquet                1,565 B   <- data
+      txn_ts_day=2026-12-02/00000-2-19a2b473....parquet                1,524 B   <- data
+
+
+============================================================================================
+ STEP 3  |  ACID row-level changes: UPDATE and DELETE
+============================================================================================
+
+  sql> UPDATE lakehouse.bank.transactions SET amount = 350.00 WHERE txn_id = 1003
+
+  sql> DELETE FROM lakehouse.bank.transactions WHERE txn_id = 1002
+
+  sql> SELECT * FROM lakehouse.bank.transactions ORDER BY txn_id
++------+----------+----------+-------+-------------------+
+|txn_id|account_id|txn_type  |amount |txn_ts             |
++------+----------+----------+-------+-------------------+
+|1001  |ACC-01    |DEPOSIT   |5000.00|2026-12-01 09:15:00|
+|1003  |ACC-01    |WITHDRAWAL|350.00 |2026-12-02 11:00:00|
+|1004  |ACC-03    |DEPOSIT   |750.00 |2026-12-02 14:45:00|
++------+----------+----------+-------+-------------------+
+
+
+============================================================================================
+ STEP 4  |  Transactional ingestion with MERGE INTO (upsert)
+============================================================================================
+
+  sql> CREATE OR REPLACE TEMP VIEW incoming_batch AS
+  sql> SELECT * FROM VALUES
+  sql>   (1004L, 'ACC-03', 'DEPOSIT',     800.00, TIMESTAMP '2026-12-02 14:45:00'),
+  sql>   (1005L, 'ACC-02', 'WITHDRAWAL',  200.00, TIMESTAMP '2026-12-03 09:05:00'),
+  sql>   (1006L, 'ACC-04', 'DEPOSIT',    9900.00, TIMESTAMP '2026-12-03 16:20:00')
+  sql> AS batch(txn_id, account_id, txn_type, amount, txn_ts)
+
+  sql> MERGE INTO lakehouse.bank.transactions AS target
+  sql> USING incoming_batch AS source
+  sql> ON target.txn_id = source.txn_id
+  sql> WHEN MATCHED THEN UPDATE SET *
+  sql> WHEN NOT MATCHED THEN INSERT *
+
+  sql> SELECT * FROM lakehouse.bank.transactions ORDER BY txn_id
++------+----------+----------+-------+-------------------+
+|txn_id|account_id|txn_type  |amount |txn_ts             |
++------+----------+----------+-------+-------------------+
+|1001  |ACC-01    |DEPOSIT   |5000.00|2026-12-01 09:15:00|
+|1003  |ACC-01    |WITHDRAWAL|350.00 |2026-12-02 11:00:00|
+|1004  |ACC-03    |DEPOSIT   |800.00 |2026-12-02 14:45:00|
+|1005  |ACC-02    |WITHDRAWAL|200.00 |2026-12-03 09:05:00|
+|1006  |ACC-04    |DEPOSIT   |9900.00|2026-12-03 16:20:00|
++------+----------+----------+-------+-------------------+
+
+  -- Re-run the SAME batch (a retry after a failure). MERGE on the key means no duplicates:
+  sql> MERGE INTO lakehouse.bank.transactions AS target
+  sql> USING incoming_batch AS source
+  sql> ON target.txn_id = source.txn_id
+  sql> WHEN MATCHED THEN UPDATE SET *
+  sql> WHEN NOT MATCHED THEN INSERT *
+
+  sql> SELECT count(*) AS row_count, count(DISTINCT txn_id) AS distinct_txn_ids FROM lakehouse.bank.transactions
++---------+----------------+
+|row_count|distinct_txn_ids|
++---------+----------------+
+|5        |5               |
++---------+----------------+
+
+
+============================================================================================
+ STEP 5  |  Snapshots and TIME TRAVEL
+============================================================================================
+
+  sql> SELECT snapshot_id, committed_at, operation,
+  sql>        summary['added-records']   AS added_rows,
+  sql>        summary['deleted-records'] AS deleted_rows,
+  sql>        summary['total-records']   AS total_rows
+  sql> FROM lakehouse.bank.transactions.snapshots
+  sql> ORDER BY committed_at
++-------------------+-----------------------+---------+----------+------------+----------+
+|snapshot_id        |committed_at           |operation|added_rows|deleted_rows|total_rows|
++-------------------+-----------------------+---------+----------+------------+----------+
+|5187834853245566243|2026-12-23 11:17:42.349|append   |4         |NULL        |4         |
+|6779729534083382720|2026-12-23 11:17:44.768|overwrite|2         |2           |4         |
+|4295757906085252241|2026-12-23 11:17:45.365|overwrite|1         |2           |3         |
+|2568586270073960908|2026-12-23 11:17:46.702|overwrite|4         |2           |5         |
+|7830133838023231834|2026-12-23 11:17:47.37 |overwrite|4         |4           |5         |
++-------------------+-----------------------+---------+----------+------------+----------+
+
+  -- The table exactly as it was after the very first insert:
+  sql> SELECT * FROM lakehouse.bank.transactions VERSION AS OF 5187834853245566243 ORDER BY txn_id
++------+----------+----------+-------+-------------------+
+|txn_id|account_id|txn_type  |amount |txn_ts             |
++------+----------+----------+-------+-------------------+
+|1001  |ACC-01    |DEPOSIT   |5000.00|2026-12-01 09:15:00|
+|1002  |ACC-02    |DEPOSIT   |1200.00|2026-12-01 10:30:00|
+|1003  |ACC-01    |WITHDRAWAL|300.00 |2026-12-02 11:00:00|
+|1004  |ACC-03    |DEPOSIT   |750.00 |2026-12-02 14:45:00|
++------+----------+----------+-------+-------------------+
+
+  -- Or ask by wall-clock time instead of snapshot id:
+  sql> SELECT count(*) AS rows_at_that_time
+  sql> FROM lakehouse.bank.transactions TIMESTAMP AS OF '2026-12-23 11:17:44.768'
++-----------------+
+|rows_at_that_time|
++-----------------+
+|4                |
++-----------------+
+
+
+============================================================================================
+ STEP 6  |  SCHEMA EVOLUTION: add and rename columns
+============================================================================================
+
+  sql> ALTER TABLE lakehouse.bank.transactions ADD COLUMN channel STRING
+
+  sql> ALTER TABLE lakehouse.bank.transactions RENAME COLUMN txn_type TO transaction_type
+
+  sql> INSERT INTO lakehouse.bank.transactions VALUES
+  sql>   (1007, 'ACC-01', 'DEPOSIT', 450.00, TIMESTAMP '2026-12-04 08:00:00', 'MOBILE')
+
+  sql> SELECT * FROM lakehouse.bank.transactions ORDER BY txn_id
++------+----------+----------------+-------+-------------------+-------+
+|txn_id|account_id|transaction_type|amount |txn_ts             |channel|
++------+----------+----------------+-------+-------------------+-------+
+|1001  |ACC-01    |DEPOSIT         |5000.00|2026-12-01 09:15:00|NULL   |
+|1003  |ACC-01    |WITHDRAWAL      |350.00 |2026-12-02 11:00:00|NULL   |
+|1004  |ACC-03    |DEPOSIT         |800.00 |2026-12-02 14:45:00|NULL   |
+|1005  |ACC-02    |WITHDRAWAL      |200.00 |2026-12-03 09:05:00|NULL   |
+|1006  |ACC-04    |DEPOSIT         |9900.00|2026-12-03 16:20:00|NULL   |
+|1007  |ACC-01    |DEPOSIT         |450.00 |2026-12-04 08:00:00|MOBILE |
++------+----------+----------------+-------+-------------------+-------+
+
+
+============================================================================================
+ STEP 7  |  PARTITION management: hidden partitioning and partition evolution
+============================================================================================
+
+  sql> SELECT partition, spec_id, record_count, file_count
+  sql> FROM lakehouse.bank.transactions.partitions
+  sql> ORDER BY partition
++------------+-------+------------+----------+
+|partition   |spec_id|record_count|file_count|
++------------+-------+------------+----------+
+|{2026-12-01}|0      |1           |1         |
+|{2026-12-02}|0      |2           |1         |
+|{2026-12-03}|0      |2           |1         |
+|{2026-12-04}|0      |1           |1         |
++------------+-------+------------+----------+
+
+  -- Change the layout for FUTURE data: also bucket by account. Existing files stay as they are.
+  sql> ALTER TABLE lakehouse.bank.transactions ADD PARTITION FIELD bucket(4, account_id)
+
+  sql> INSERT INTO lakehouse.bank.transactions VALUES
+  sql>   (1008, 'ACC-02', 'DEPOSIT',    620.00, TIMESTAMP '2026-12-05 10:10:00', 'WEB'),
+  sql>   (1009, 'ACC-05', 'WITHDRAWAL',  75.00, TIMESTAMP '2026-12-05 12:40:00', 'ATM')
+
+  sql> SELECT spec_id, partition, record_count
+  sql> FROM lakehouse.bank.transactions.files
+  sql> ORDER BY spec_id, partition
++-------+------------------+------------+
+|spec_id|partition         |record_count|
++-------+------------------+------------+
+|0      |{2026-12-01, NULL}|1           |
+|0      |{2026-12-02, NULL}|2           |
+|0      |{2026-12-03, NULL}|2           |
+|0      |{2026-12-04, NULL}|1           |
+|1      |{2026-12-05, 0}   |2           |
++-------+------------------+------------+
+
+
+============================================================================================
+ STEP 8  |  ROLLBACK a bad load
+============================================================================================
+
+  sql> INSERT INTO lakehouse.bank.transactions VALUES
+  sql>   (9999, 'ACC-??', 'DEPOSIT', -1000000.00, TIMESTAMP '2026-12-05 23:59:00', NULL)
+
+  sql> SELECT count(*) AS row_count, min(amount) AS smallest_amount FROM lakehouse.bank.transactions
++---------+---------------+
+|row_count|smallest_amount|
++---------+---------------+
+|9        |-1000000.00    |
++---------+---------------+
+
+  sql> CALL lakehouse.system.rollback_to_snapshot('bank.transactions', 2141195277557248077)
++--------------------+-------------------+
+|previous_snapshot_id|current_snapshot_id|
++--------------------+-------------------+
+|8781806133058747466 |2141195277557248077|
++--------------------+-------------------+
+
+  sql> SELECT count(*) AS row_count, min(amount) AS smallest_amount FROM lakehouse.bank.transactions
++---------+---------------+
+|row_count|smallest_amount|
++---------+---------------+
+|8        |75.00          |
++---------+---------------+
+
+
+============================================================================================
+ STEP 9  |  MAINTENANCE: compact small files, expire old snapshots
+============================================================================================
+
+  -- Simulate a trickle of tiny commits: three single-row inserts into the same day.
+  sql> INSERT INTO lakehouse.bank.transactions VALUES (1010, 'ACC-02', 'DEPOSIT', 40.00, TIMESTAMP '2026-12-05 15:01:00', 'WEB')
+
+  sql> INSERT INTO lakehouse.bank.transactions VALUES (1011, 'ACC-05', 'DEPOSIT', 55.00, TIMESTAMP '2026-12-05 15:02:00', 'WEB')
+
+  sql> INSERT INTO lakehouse.bank.transactions VALUES (1012, 'ACC-02', 'DEPOSIT', 60.00, TIMESTAMP '2026-12-05 15:03:00', 'WEB')
+
+  sql> SELECT partition, spec_id, count(*) AS data_files, sum(record_count) AS row_count
+  sql> FROM lakehouse.bank.transactions.files
+  sql> GROUP BY partition, spec_id
+  sql> ORDER BY partition
++------------------+-------+----------+---------+
+|partition         |spec_id|data_files|row_count|
++------------------+-------+----------+---------+
+|{2026-12-01, NULL}|0      |1         |1        |
+|{2026-12-02, NULL}|0      |1         |2        |
+|{2026-12-03, NULL}|0      |1         |2        |
+|{2026-12-04, NULL}|0      |1         |1        |
+|{2026-12-05, 0}   |1      |4         |5        |
++------------------+-------+----------+---------+
+
+  -- Compaction: the 4 small files of 5 Dec become 1. Older files move to the new day+bucket layout.
+  sql> CALL lakehouse.system.rewrite_data_files(
+  sql>   table   => 'bank.transactions',
+  sql>   options => map('min-input-files', '2')
+  sql> )
++--------------------------+----------------------+
+|rewritten_data_files_count|added_data_files_count|
++--------------------------+----------------------+
+|8                         |7                     |
++--------------------------+----------------------+
+
+  sql> SELECT partition, spec_id, count(*) AS data_files, sum(record_count) AS row_count
+  sql> FROM lakehouse.bank.transactions.files
+  sql> GROUP BY partition, spec_id
+  sql> ORDER BY partition
++---------------+-------+----------+---------+
+|partition      |spec_id|data_files|row_count|
++---------------+-------+----------+---------+
+|{2026-12-01, 0}|1      |1         |1        |
+|{2026-12-02, 0}|1      |1         |1        |
+|{2026-12-02, 1}|1      |1         |1        |
+|{2026-12-03, 0}|1      |1         |1        |
+|{2026-12-03, 2}|1      |1         |1        |
+|{2026-12-04, 0}|1      |1         |1        |
+|{2026-12-05, 0}|1      |1         |5        |
++---------------+-------+----------+---------+
+
+  -- Expire history we no longer need (this is what bounds time travel and storage cost):
+  sql> CALL lakehouse.system.expire_snapshots(
+  sql>   table       => 'bank.transactions',
+  sql>   older_than  => TIMESTAMP '2099-01-01 00:00:00',
+  sql>   retain_last => 1
+  sql> )
++------------------------+----------------------------+----------------------------+
+|deleted_data_files_count|deleted_manifest_files_count|deleted_manifest_lists_count|
++------------------------+----------------------------+----------------------------+
+|14                      |16                          |11                          |
++------------------------+----------------------------+----------------------------+
+
+  sql> SELECT snapshot_id, committed_at, operation FROM lakehouse.bank.transactions.snapshots
++-------------------+-----------------------+---------+
+|snapshot_id        |committed_at           |operation|
++-------------------+-----------------------+---------+
+|1383531258981241373|2026-12-23 11:17:50.893|replace  |
++-------------------+-----------------------+---------+
+
+  Files in storage: final state
+  file:/home/<you>/iceberg-demo/warehouse/bank/transactions
+    metadata/  (26 files)
+    data/  (7 files)
+      txn_ts_day=2026-12-01/account_id_bucket_4=0/00000-69-017a2dbd....parquet   1,805 B   <- data
+      txn_ts_day=2026-12-02/account_id_bucket_4=0/00000-69-017a2dbd....parquet   1,825 B   <- data
+      txn_ts_day=2026-12-02/account_id_bucket_4=1/00000-69-017a2dbd....parquet   1,805 B   <- data
+      txn_ts_day=2026-12-03/account_id_bucket_4=0/00000-69-017a2dbd....parquet   1,825 B   <- data
+      txn_ts_day=2026-12-03/account_id_bucket_4=2/00000-69-017a2dbd....parquet   1,805 B   <- data
+      txn_ts_day=2026-12-04/account_id_bucket_4=0/00000-69-017a2dbd....parquet   1,858 B   <- data
+      txn_ts_day=2026-12-05/account_id_bucket_4=0/00000-67-da5f91ef....parquet   2,026 B   <- data
+
+  sql> SELECT * FROM lakehouse.bank.transactions ORDER BY txn_id
++------+----------+----------------+-------+-------------------+-------+
+|txn_id|account_id|transaction_type|amount |txn_ts             |channel|
++------+----------+----------------+-------+-------------------+-------+
+|1001  |ACC-01    |DEPOSIT         |5000.00|2026-12-01 09:15:00|NULL   |
+|1003  |ACC-01    |WITHDRAWAL      |350.00 |2026-12-02 11:00:00|NULL   |
+|1004  |ACC-03    |DEPOSIT         |800.00 |2026-12-02 14:45:00|NULL   |
+|1005  |ACC-02    |WITHDRAWAL      |200.00 |2026-12-03 09:05:00|NULL   |
+|1006  |ACC-04    |DEPOSIT         |9900.00|2026-12-03 16:20:00|NULL   |
+|1007  |ACC-01    |DEPOSIT         |450.00 |2026-12-04 08:00:00|MOBILE |
+|1008  |ACC-02    |DEPOSIT         |620.00 |2026-12-05 10:10:00|WEB    |
+|1009  |ACC-05    |WITHDRAWAL      |75.00  |2026-12-05 12:40:00|ATM    |
+|1010  |ACC-02    |DEPOSIT         |40.00  |2026-12-05 15:01:00|WEB    |
+|1011  |ACC-05    |DEPOSIT         |55.00  |2026-12-05 15:02:00|WEB    |
+|1012  |ACC-02    |DEPOSIT         |60.00  |2026-12-05 15:03:00|WEB    |
++------+----------+----------------+-------+-------------------+-------+
+
+ Done. One table: ACID writes, MERGE ingestion, time travel, schema and partition evolution, rollback, maintenance.
+
+
