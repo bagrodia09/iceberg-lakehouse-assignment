@@ -91,7 +91,7 @@ Your fork, holding these three files in its root:
 | `output.txt` | The output of one full run |
 | `SUBMISSION.md` | The run command and your two written answers |
 
-Send the link to your fork to the session presenter.
+Update the link to the Code camp Assessment Form.
 
 ## How it is checked
 
