@@ -1,0 +1,171 @@
+WARNING: Using incubator modules: jdk.incubator.vector
+Using Spark's default log4j profile: org/apache/spark/log4j2-defaults.properties
+26/12/28 05:29:14 WARN Utils: Your hostname, INL-G1TTLX3, resolves to a loopback address: 127.0.1.1; using 10.255.255.254 instead (on interface lo)
+26/12/28 05:29:14 WARN Utils: Set SPARK_LOCAL_IP if you need to bind to another address
+26/12/28 05:29:14 WARN NativeCodeLoader: Unable to load native-hadoop library for your platform... using builtin-java classes where applicable
+Using Spark's default log4j profile: org/apache/spark/log4j2-defaults.properties
+Setting default log level to "WARN".
+To adjust logging level use sc.setLogLevel(newLevel). For SparkR, use setLogLevel(newLevel).
+
+================================================================================
+CREATE TABLE lakehouse.shop.orders
+================================================================================
+sql> CREATE NAMESPACE IF NOT EXISTS lakehouse.shop
+sql> DROP TABLE IF EXISTS lakehouse.shop.orders PURGE
+sql> CREATE TABLE lakehouse.shop.orders (
+sql>   order_id     BIGINT,
+sql>   customer_id  STRING,
+sql>   status       STRING,
+sql>   amount       DECIMAL(12,2),
+sql>   order_ts     TIMESTAMP
+sql> )
+sql> USING iceberg
+sql> PARTITIONED BY (days(order_ts))
+sql> TBLPROPERTIES ('format-version' = '2')
+
+================================================================================
+1. INSERT (6 orders across 2 different days)
+================================================================================
+sql> INSERT INTO lakehouse.shop.orders VALUES
+sql>   (1, 'CUST-01', 'PENDING',   120.00, TIMESTAMP '2026-12-01 09:00:00'),
+sql>   (2, 'CUST-02', 'COMPLETED', 250.50, TIMESTAMP '2026-12-01 11:30:00'),
+sql>   (3, 'CUST-03', 'PENDING',    75.00, TIMESTAMP '2026-12-01 15:45:00'),
+sql>   (4, 'CUST-01', 'COMPLETED', 300.00, TIMESTAMP '2026-12-02 10:15:00'),
+sql>   (5, 'CUST-04', 'SHIPPED',   450.25, TIMESTAMP '2026-12-02 13:20:00'),
+sql>   (6, 'CUST-02', 'PENDING',    90.00, TIMESTAMP '2026-12-02 16:00:00')
+sql> SELECT * FROM lakehouse.shop.orders ORDER BY order_id
++--------+-----------+---------+------+-------------------+
+|order_id|customer_id|status   |amount|order_ts           |
++--------+-----------+---------+------+-------------------+
+|1       |CUST-01    |PENDING  |120.00|2026-12-01 09:00:00|
+|2       |CUST-02    |COMPLETED|250.50|2026-12-01 11:30:00|
+|3       |CUST-03    |PENDING  |75.00 |2026-12-01 15:45:00|
+|4       |CUST-01    |COMPLETED|300.00|2026-12-02 10:15:00|
+|5       |CUST-04    |SHIPPED  |450.25|2026-12-02 13:20:00|
+|6       |CUST-02    |PENDING  |90.00 |2026-12-02 16:00:00|
++--------+-----------+---------+------+-------------------+
+
+
+================================================================================
+2. INGEST WITH MERGE (update 2 existing, insert 2 new — run twice)
+================================================================================
+sql> CREATE OR REPLACE TEMP VIEW incoming_orders AS
+sql> SELECT * FROM VALUES
+sql>   (1L, 'CUST-01', 'COMPLETED', 120.00, TIMESTAMP '2026-12-01 09:00:00'),
+sql>   (3L, 'CUST-03', 'SHIPPED',    80.00, TIMESTAMP '2026-12-01 15:45:00'),
+sql>   (7L, 'CUST-05', 'PENDING',   150.00, TIMESTAMP '2026-12-03 09:30:00'),
+sql>   (8L, 'CUST-06', 'COMPLETED', 210.00, TIMESTAMP '2026-12-03 14:10:00')
+sql> AS batch(order_id, customer_id, status, amount, order_ts)
+
+-- First MERGE run --
+sql> MERGE INTO lakehouse.shop.orders AS target
+sql> USING incoming_orders AS source
+sql> ON target.order_id = source.order_id
+sql> WHEN MATCHED THEN UPDATE SET *
+sql> WHEN NOT MATCHED THEN INSERT *
+sql> SELECT count(*) AS row_count_after_merge_1 FROM lakehouse.shop.orders
++-----------------------+
+|row_count_after_merge_1|
++-----------------------+
+|8                      |
++-----------------------+
+
+
+-- Second MERGE run (same batch, should remain idempotent) --
+sql> MERGE INTO lakehouse.shop.orders AS target
+sql> USING incoming_orders AS source
+sql> ON target.order_id = source.order_id
+sql> WHEN MATCHED THEN UPDATE SET *
+sql> WHEN NOT MATCHED THEN INSERT *
+sql> SELECT count(*) AS row_count_after_merge_2 FROM lakehouse.shop.orders
++-----------------------+
+|row_count_after_merge_2|
++-----------------------+
+|8                      |
++-----------------------+
+
+
+================================================================================
+3. TIME TRAVEL (first snapshot vs current row count)
+================================================================================
+sql> SELECT count(*) AS first_snapshot_row_count FROM lakehouse.shop.orders VERSION AS OF 7732487585523163280
++------------------------+
+|first_snapshot_row_count|
++------------------------+
+|6                       |
++------------------------+
+
+sql> SELECT count(*) AS current_row_count FROM lakehouse.shop.orders
++-----------------+
+|current_row_count|
++-----------------+
+|8                |
++-----------------+
+
+
+================================================================================
+4. EVOLVE THE SCHEMA (add payment_method column)
+================================================================================
+sql> ALTER TABLE lakehouse.shop.orders ADD COLUMN payment_method STRING
+sql> INSERT INTO lakehouse.shop.orders VALUES
+sql>   (9, 'CUST-03', 'COMPLETED', 199.99, TIMESTAMP '2026-12-04 10:00:00', 'CARD')
+sql> SELECT * FROM lakehouse.shop.orders ORDER BY order_id
++--------+-----------+---------+------+-------------------+--------------+
+|order_id|customer_id|status   |amount|order_ts           |payment_method|
++--------+-----------+---------+------+-------------------+--------------+
+|1       |CUST-01    |COMPLETED|120.00|2026-12-01 09:00:00|NULL          |
+|2       |CUST-02    |COMPLETED|250.50|2026-12-01 11:30:00|NULL          |
+|3       |CUST-03    |SHIPPED  |80.00 |2026-12-01 15:45:00|NULL          |
+|4       |CUST-01    |COMPLETED|300.00|2026-12-02 10:15:00|NULL          |
+|5       |CUST-04    |SHIPPED  |450.25|2026-12-02 13:20:00|NULL          |
+|6       |CUST-02    |PENDING  |90.00 |2026-12-02 16:00:00|NULL          |
+|7       |CUST-05    |PENDING  |150.00|2026-12-03 09:30:00|NULL          |
+|8       |CUST-06    |COMPLETED|210.00|2026-12-03 14:10:00|NULL          |
+|9       |CUST-03    |COMPLETED|199.99|2026-12-04 10:00:00|CARD          |
++--------+-----------+---------+------+-------------------+--------------+
+
+
+================================================================================
+5. EVOLVE THE PARTITIONING (add bucket(4, customer_id))
+================================================================================
+sql> ALTER TABLE lakehouse.shop.orders ADD PARTITION FIELD bucket(4, customer_id)
+sql> INSERT INTO lakehouse.shop.orders VALUES
+sql>   (10, 'CUST-04', 'COMPLETED', 340.00, TIMESTAMP '2026-12-05 12:00:00', 'UPI')
+sql> SELECT spec_id, partition FROM lakehouse.shop.orders.files ORDER BY spec_id, partition
++-------+------------------+
+|spec_id|partition         |
++-------+------------------+
+|0      |{2026-12-01, NULL}|
+|0      |{2026-12-02, NULL}|
+|0      |{2026-12-03, NULL}|
+|0      |{2026-12-04, NULL}|
+|1      |{2026-12-05, 1}   |
++-------+------------------+
+
+
+================================================================================
+6. ROLL BACK (insert bad order and roll back to previous snapshot)
+================================================================================
+sql> INSERT INTO lakehouse.shop.orders VALUES
+sql>   (999, 'CUST-BAD', 'PENDING', -5000.00, TIMESTAMP '2026-12-05 23:59:00', NULL)
+sql> SELECT count(*) AS row_count_before_rollback FROM lakehouse.shop.orders
++-------------------------+
+|row_count_before_rollback|
++-------------------------+
+|11                       |
++-------------------------+
+
+sql> CALL lakehouse.system.rollback_to_snapshot('shop.orders', 2299422471822406990)
++--------------------+-------------------+
+|previous_snapshot_id|current_snapshot_id|
++--------------------+-------------------+
+|7113135760101157115 |2299422471822406990|
++--------------------+-------------------+
+
+sql> SELECT count(*) AS row_count_after_rollback FROM lakehouse.shop.orders
++------------------------+
+|row_count_after_rollback|
++------------------------+
+|10                      |
++------------------------+
+
